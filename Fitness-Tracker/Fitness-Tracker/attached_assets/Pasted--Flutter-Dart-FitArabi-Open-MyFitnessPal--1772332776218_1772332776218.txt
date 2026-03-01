@@ -1,0 +1,281 @@
+أريد منك أن تنشئ تطبيق موبايل كامل (Flutter/Dart) اسمه "FitArabi Open" يشبه MyFitnessPal لكنه يعتمد فقط على بيانات مفتوحة بدون أي مفاتيح API مدفوعة.
+
+⚠️ شروط أساسية:
+- لا تستخدم أي خدمة تحتاج API Key (مثل Nutritionix, FatSecret, USDA…).
+- اعتمد فقط على:
+  1) OpenFoodFacts API (مفتوح تماماً للقراءة، بدون مفتاح) للحصول على بيانات المنتجات والباركود والسعرات [web:17][web:24][web:51].
+  2) ملف/قاعدة بيانات محلية من Dataset غذائي مفتوح مثل "OpenNutrition Foods Database" يتم تضمينه داخل التطبيق كملف (مثلاً JSON/SQLite) يحتوي أطعمة عامة مع السعرات لكل 100غ [web:53].
+
+========================
+1) المعمارية العامة للتطبيق
+========================
+- إطار العمل: Flutter (null-safety).
+- المنصات: Android + iOS (ويمكن Web لو أمكن).
+- طبقات:
+  - data (مصادر البيانات + parsers + local DB).
+  - domain (models + repositories).
+  - presentation (providers/controllers + UIscreens).
+- إدارة الحالة: استخدم Provider أو Riverpod.
+
+========================
+2) مصدر البيانات رقم 1: OpenFoodFacts (بدون مفاتيح)
+========================
+أنشئ خدمة باسم OpenFoodFactsService في:
+lib/services/open_food_facts_service.dart
+
+وظائف الخدمة:
+- البحث النصي عن الأطعمة:
+  - استخدم endpoint:
+    GET https://world.openfoodfacts.org/cgi/search.pl?search_terms=QUERY&search_simple=1&json=1&page_size=20
+  - أضف المعاملات:
+    - search_terms = النص الذي يكتبه المستخدم (بالعربي أو الإنجليزي).
+    - search_simple = 1
+    - json = 1
+    - page_size = 20
+  - أضف Header:
+    - 'User-Agent': 'FitArabiOpen/1.0 (contact@fitarabi.com)'
+  - حلّل response:
+    - لكل منتج في products[]:
+      - name = product_name أو product_name_ar
+      - calories_100g = nutriments.energy-kcal_100g (أو energy-kj_100g مع تحويل لو لزم) [web:19][web:51].
+      - protein_100g = nutriments.proteins_100g
+      - carbs_100g = nutriments.carbohydrates_100g
+      - fat_100g = nutriments.fat_100g
+      - image_url = image_url إن وجد
+
+- البحث بالباركود:
+  - GET https://world.openfoodfacts.org/api/v0/product/BARCODE.json
+  - نفس الـHeader.
+  - حلّل:
+    - product.product_name(_ar)
+    - product.nutriments.energy-kcal_100g
+    - proteins_100g, carbohydrates_100g, fat_100g
+  - لو المنتج غير موجود، ارجع null.
+
+- لا يوجد أي API Key أو Token، فقط User-Agent محترم [web:17][web:51].
+
+========================
+3) مصدر البيانات رقم 2: Dataset محلي مفتوح (بدون إنترنت)
+========================
+استخدم Dataset مفتوح مثل "OpenNutrition Foods Database" (ملف TSV/JSON فيه غذاء عام مع السعرات لكل 100غ) [web:53].
+
+- أنشئ ملف بيانات داخل المشروع، مثلاً:
+  assets/data/opennutrition_compact.json
+- يحتوي قائمة من العناصر:
+  [
+    {
+      "id": "chicken_grilled",
+      "name_en": "Grilled chicken breast",
+      "name_ar": "صدر دجاج مشوي",
+      "nutrition_100g": {
+        "calories": 165,
+        "protein": 31,
+        "carbs": 0,
+        "fat": 3.6
+      }
+    },
+    ...
+  ]
+
+- أنشئ خدمة LocalFoodDatabase في:
+  lib/services/local_food_database.dart
+
+وظائف الخدمة:
+- تحميل الملف JSON من assets في أول تشغيل (rootBundle.loadString).
+- تحويله إلى List<LocalFoodItem>.
+- توفير:
+  - Future<List<FoodItem>> searchByText(String query)
+    • فلترة العناصر بحيث name_ar أو name_en يحتوي النص (case-insensitive).
+  - Future<FoodItem?> getById(String id)
+
+بهذا الشكل التطبيق يملك قاعدة بيانات غذاء داخلية، تعمل حتى بدون إنترنت.
+
+========================
+4) الموديل الموحّد للأطعمة
+========================
+أنشئ ملف: lib/models/food_item.dart
+
+class FoodItem {
+  final String id;
+  final String name;
+  final double caloriesPer100g;
+  final double proteinPer100g;
+  final double carbsPer100g;
+  final double fatPer100g;
+  final String source; // 'openfoodfacts' أو 'local'
+  final String? imageUrl;
+
+  FoodItem({
+    required this.id,
+    required this.name,
+    required this.caloriesPer100g,
+    required this.proteinPer100g,
+    required this.carbsPer100g,
+    required this.fatPer100g,
+    required this.source,
+    this.imageUrl,
+  });
+}
+
+========================
+5) Repository يجمع المصادر المفتوحة
+========================
+أنشئ FoodRepository في:
+lib/repositories/food_repository.dart
+
+- يعتمد على:
+  - OpenFoodFactsService
+  - LocalFoodDatabase
+
+الدوال:
+- Future<List<FoodItem>> searchFoods(String query):
+  1. يبحث في LocalFoodDatabase أولاً (نتائج سريعة بدون إنترنت).
+  2. ثم يستدعي OpenFoodFactsService.searchByText(query).
+  3. يدمج النتائج (مع تجنب التكرار إن وجد).
+  4. يعيد List<FoodItem>.
+
+- Future<FoodItem?> searchByBarcode(String barcode):
+  - يستدعي OpenFoodFactsService.getByBarcode(barcode) فقط (لأن local لا يدعم باركود).
+  - يعيد FoodItem أو null.
+
+========================
+6) منطق حساب الكميات والحصص
+========================
+في واجهة التفاصيل:
+- يعرض القيم لكل 100غ.
+- حقل إدخال للكمية (بالغرام) مثلاً: 50 أو 150.
+- دوال لحساب القيمة الفعلية:
+  - calories = caloriesPer100g * grams / 100
+  - protein = proteinPer100g * grams / 100
+  - carbs = carbsPer100g * grams / 100
+  - fat = fatPer100g * grams / 100
+
+========================
+7) تتبع اليوم (مثل MyFitnessPal لكن بسيط)
+========================
+أنشئ موديل لوجبات اليوم:
+- MealType: breakfast / lunch / dinner / snack
+- DailyEntry:
+  - DateTime date
+  - MealType mealType
+  - FoodItem food
+  - double grams
+  - double calories
+  - protein / carbs / fat
+
+استخدم Hive أو SQLite لتخزين:
+- وجبات كل يوم.
+- وزن المستخدم.
+- الهدف من السعرات (targetCalories).
+
+أنشئ DailyLogRepository يدير:
+- إضافة عنصر لوجبة معينة.
+- إرجاع وجبات اليوم.
+- حساب مجموع السعرات، البروتين، الكارب، الدهون لليوم.
+
+========================
+8) واجهات التطبيق بالتفصيل
+========================
+
+A) شاشة الإعداد الأول (Onboarding):
+- إدخال:
+  - الاسم
+  - العمر
+  - الجنس
+  - الطول
+  - الوزن الحالي
+  - الهدف (زيادة / نقصان / تثبيت)
+- احسب BMR وTDEE في الكود (بدون أي API) وخزن:
+  - targetCalories = TDEE ± نسبة بسيطة حسب الهدف.
+
+B) الشاشة الرئيسية HomeScreen:
+- تعرض:
+  - دائرة أو شريط يوضح:
+    • السعرات المستهلكة اليوم / الهدف.
+  - نص: "أكلت اليوم: X من Y سعره".
+- أزرار:
+  - "إضافة وجبة" → يفتح شاشة اختيار الوجبة.
+  - "بحث عن طعام" → يفتح FoodSearchScreen.
+  - "مسح باركود" (اختياري لو أضفت حزمة barcode_scan) → يستخدم OpenFoodFacts.
+
+C) شاشة البحث عن طعام FoodSearchScreen:
+- TextField للبحث (RTL).
+- عند الضغط "بحث":
+  - استدعاء FoodRepository.searchFoods(query).
+- عرض النتائج في ListView:
+  - اسم الطعام.
+  - السعرات لكل 100غ.
+  - مصدر البيانات (Local أو OpenFoodFacts).
+- عند الضغط على عنصر:
+  - الانتقال لصفحة التفاصيل.
+
+D) شاشة التفاصيل FoodDetailsScreen:
+- تعرض:
+  - اسم الطعام.
+  - القيم لكل 100غ.
+- حقل رقم للغرامات (افتراضي 100).
+- يعرض قيم محسوبة للكمية المدخلة.
+- أزرار:
+  - "إضافة للإفطار"
+  - "إضافة للغداء"
+  - "إضافة للعشاء"
+  - "إضافة لسناك"
+
+E) شاشة سجل اليوم DailyLogScreen:
+- تقسيم لقسم إفطار/غداء/عشاء/سناك.
+- تحت كل قسم العناصر المضافة + السعرات.
+- أسفل الشاشة مجموع اليوم.
+
+F) شاشة التقارير ProgressScreen:
+- رسم بياني بسيط للوزن عبر الأيام.
+- رسم بياني للسعرات اليومية لآخر 7 أيام.
+
+========================
+9) التصميم (UI/UX)
+========================
+- RTL كامل.
+- خط عربي: Cairo أو NotoSansArabic.
+- ألوان:
+  - Primary: #4CAF50 (أخضر صحي).
+  - Secondary: #2196F3 (أزرق).
+  - خلفية: رمادي فاتح.
+- BottomNavigationBar بـ 4 Tabs:
+  1) اليوم Today
+  2) الأطعمة Foods
+  3) التقارير Progress
+  4) الإعدادات Settings
+
+========================
+10) pubspec.yaml والحزم
+========================
+أضف الحزم:
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.1.0          // لطلبات OpenFoodFacts [web:17]
+  provider: ^6.0.5      // إدارة الحالة
+  hive: ^2.2.3          // تخزين محلي للوجبات
+  hive_flutter: ^1.1.0
+  shared_preferences: ^2.2.0
+  intl: ^0.19.0
+  fl_chart: ^0.65.0     // الرسوم البيانية
+
+واحرص على:
+- تفعيل assets:
+  assets:
+    - assets/data/opennutrition_compact.json
+
+========================
+11) المطلوب من النموذج
+========================
+- كتابة جميع الملفات الأساسية:
+  - models: FoodItem, DailyEntry, MealType.
+  - services: OpenFoodFactsService, LocalFoodDatabase.
+  - repositories: FoodRepository, DailyLogRepository.
+  - state management: providers/controllers للبحث والوجبات.
+  - الشاشات الكاملة: OnboardingScreen, HomeScreen, FoodSearchScreen, FoodDetailsScreen, DailyLogScreen, ProgressScreen, SettingsScreen.
+- ربط الكل في main.dart وتشغيل RTL.
+
+التطبيق يجب أن يعمل 100% فقط بالاعتماد على:
+- OpenFoodFacts API (بدون مفاتيح).
+- Dataset غذائي محلي مضمّن داخل التطبيق (بدون إنترنت).
